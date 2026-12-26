@@ -1,0 +1,445 @@
+"""
+DEEP CAVE - an ASCII adventure for Pydroid 3
+Pure Python: no pygame, nothing to install.
+Type a move and press Enter.
+"""
+import os
+import random
+import textwrap
+
+W, H = 30, 14      # map size, small enough for a phone
+FLOORS = 5
+SIGHT = 5          # how far your torch reaches
+MOVES = {"w": (0, -1), "s": (0, 1), "a": (-1, 0), "d": (1, 0)}
+
+# symbol: (name, hp, attack, defence, xp)
+BEASTS = {
+    "r": ("rat", 7, 6, 0, 5),
+    "b": ("bat", 6, 7, 0, 6),
+    "s": ("snake", 11, 8, 1, 9),
+    "g": ("goblin", 16, 10, 2, 13),
+    "T": ("troll", 26, 13, 3, 22),
+    "D": ("DRAGON", 75, 16, 4, 100),
+}
+# which beasts live on each floor
+POOLS = ["rrb", "rbss", "ssg", "sggT", "ggT"]
+
+try:
+    FOLDER = os.path.dirname(os.path.abspath(__file__))
+except NameError:
+    FOLDER = "."
+SCORE_FILE = os.path.join(FOLDER, "deep_cave_best.txt")
+
+
+def clear():
+    print("\n" * 30)
+
+
+def ask(prompt):
+    try:
+        return input(prompt).strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print("\nBye!")
+        raise SystemExit
+
+
+def centre(room):
+    x, y, w, h = room
+    return x + w // 2, y + h // 2
+
+
+def sign(n):
+    return (n > 0) - (n < 0)
+
+
+class Beast:
+    def __init__(self, kind, x, y):
+        self.kind = kind
+        self.x, self.y = x, y
+        self.name, self.hp, self.atk, self.dfn, self.xp = BEASTS[kind]
+
+
+class Game:
+    def __init__(self):
+        self.hp = self.max_hp = 30
+        self.atk = 5
+        self.dfn = 1
+        self.gold = 0
+        self.potions = 1
+        self.level = 1
+        self.xp = 0
+        self.total_xp = 0
+        self.kills = 0
+        self.depth = 0
+        self.won = False
+        self.log = []
+        self.next_floor()
+        self.say("Find the stairs (>) and go")
+        self.say("down. Slay the DRAGON (D)!")
+
+    def say(self, text):
+        self.log.append(text)
+        del self.log[:-4]
+
+    # ---------- building a floor ----------
+    def carve(self):
+        rooms = []
+        while len(rooms) < 4:
+            rooms = []
+            for _ in range(60):
+                w = random.randint(4, 8)
+                h = random.randint(3, 4)
+                x = random.randint(1, W - w - 1)
+                y = random.randint(1, H - h - 1)
+                if all(x > a + c or x + w < a or y > b + d or y + h < b
+                       for a, b, c, d in rooms):
+                    rooms.append((x, y, w, h))
+        rooms.sort()
+        for x, y, w, h in rooms:
+            for row in range(y, y + h):
+                for col in range(x, x + w):
+                    self.grid[row][col] = "."
+        # join each room to the next with a tunnel
+        for a, b in zip(rooms, rooms[1:]):
+            (x1, y1), (x2, y2) = centre(a), centre(b)
+            for col in range(min(x1, x2), max(x1, x2) + 1):
+                self.grid[y1][col] = "."
+            for row in range(min(y1, y2), max(y1, y2) + 1):
+                self.grid[row][x2] = "."
+        return rooms
+
+    def next_floor(self):
+        self.depth += 1
+        self.grid = [["#"] * W for _ in range(H)]
+        self.seen = [[False] * W for _ in range(H)]
+        rooms = self.carve()
+        self.x, self.y = centre(rooms[0])
+
+        def gap(x, y):
+            return abs(x - self.x) + abs(y - self.y)
+
+        far_x, far_y = centre(max(rooms[1:],
+                                  key=lambda r: gap(*centre(r))))
+        free = [(x, y) for y in range(H) for x in range(W)
+                if self.grid[y][x] == "."
+                and (x, y) not in ((self.x, self.y), (far_x, far_y))]
+        random.shuffle(free)
+
+        self.beasts = []
+        if self.depth < FLOORS:
+            self.grid[far_y][far_x] = ">"
+        else:
+            self.beasts.append(Beast("D", far_x, far_y))
+
+        items = ["!"] + ["$"] * 6 + [random.choice(")]")]
+        for item in items:
+            if free:
+                x, y = free.pop()
+                self.grid[y][x] = item
+
+        spots = [p for p in free if gap(*p) >= 7]
+        for x, y in spots[:4 + self.depth]:
+            kind = random.choice(POOLS[self.depth - 1])
+            self.beasts.append(Beast(kind, x, y))
+        self.reveal()
+
+    # ---------- seeing and drawing ----------
+    def visible(self, x, y):
+        return (x - self.x) ** 2 + (y - self.y) ** 2 <= SIGHT ** 2
+
+    def reveal(self):
+        for y in range(H):
+            for x in range(W):
+                if self.visible(x, y):
+                    self.seen[y][x] = True
+
+    def in_view(self):
+        return {b for b in self.beasts if self.visible(b.x, b.y)}
+
+    def beast_at(self, x, y):
+        for b in self.beasts:
+            if b.x == x and b.y == y:
+                return b
+        return None
+
+    def draw(self):
+        clear()
+        print(" DEEP CAVE        Floor %d/%d" % (self.depth, FLOORS))
+        edge = "+" + "-" * W + "+"
+        print(edge)
+        for y in range(H):
+            line = ""
+            for x in range(W):
+                beast = self.beast_at(x, y)
+                if x == self.x and y == self.y:
+                    line += "@"
+                elif beast and self.visible(x, y):
+                    line += beast.kind
+                elif self.seen[y][x]:
+                    line += self.grid[y][x]
+                else:
+                    line += " "
+            print("|" + line + "|")
+        print(edge)
+        bars = (max(0, self.hp) * 10 + self.max_hp - 1) // self.max_hp
+        print("HP [%-10s] %d/%d" % ("=" * bars, max(0, self.hp),
+                                    self.max_hp))
+        print("Atk %d  Def %d  Lv %d  XP %d/%d" % (
+            self.atk, self.dfn, self.level, self.xp, self.level * 20))
+        print("Gold %d   Potions %d" % (self.gold, self.potions))
+        for b in sorted(self.in_view(), key=lambda b: b.name)[:3]:
+            print(" %s = %s (hp %d)" % (b.kind, b.name, b.hp))
+        print("-" * 32)
+        for message in self.log:
+            print(textwrap.fill(message, 32))
+
+    # ---------- playing ----------
+    def act(self, key):
+        """Do one action. Returns True if a turn passed."""
+        if key in MOVES:
+            dx, dy = MOVES[key]
+            x, y = self.x + dx, self.y + dy
+            beast = self.beast_at(x, y)
+            if beast:
+                self.attack(beast)
+            elif self.grid[y][x] == "#":
+                self.say("Solid rock.")
+                return False
+            else:
+                self.x, self.y = x, y
+                self.pick_up()
+                if self.grid[y][x] == ">":
+                    self.shop()
+                    self.hp = min(self.max_hp, self.hp + 6)
+                    self.next_floor()
+                    self.say("You climb down. (+6 HP)")
+                    return True
+        elif key == "p":
+            if self.potions == 0:
+                self.say("No potions left!")
+                return False
+            if self.hp == self.max_hp:
+                self.say("Your HP is already full.")
+                return False
+            self.potions -= 1
+            self.hp = min(self.max_hp, self.hp + 18)
+            self.say("Glug! You feel better.")
+        elif key == ".":
+            self.say("You wait...")
+        else:
+            return False
+
+        if not self.won:
+            self.beasts_move()
+        self.reveal()
+        return True
+
+    def pick_up(self):
+        item = self.grid[self.y][self.x]
+        if item == "$":
+            found = random.randint(5, 12) + self.depth
+            self.gold += found
+            self.say("You grab %d gold." % found)
+        elif item == "!":
+            self.potions += 1
+            self.say("You found a potion (!)")
+        elif item == ")":
+            self.atk += 2
+            self.say("A sharper sword! Atk +2")
+        elif item == "]":
+            self.dfn += 1
+            self.say("Sturdy armour! Def +1")
+        else:
+            return
+        self.grid[self.y][self.x] = "."
+
+    def attack(self, beast):
+        hit = max(1, self.atk + random.randint(-1, 2) - beast.dfn)
+        beast.hp -= hit
+        if beast.hp > 0:
+            self.say("You hit the %s: -%d" % (beast.name, hit))
+            return
+        self.beasts.remove(beast)
+        self.kills += 1
+        self.say("The %s is dead!" % beast.name)
+        self.gain(beast.xp)
+        if beast.kind == "D":
+            self.won = True
+
+    def gain(self, xp):
+        self.xp += xp
+        self.total_xp += xp
+        while self.xp >= self.level * 20:
+            self.xp -= self.level * 20
+            self.level += 1
+            self.max_hp += 6
+            self.atk += 1
+            if self.level % 3 == 0:
+                self.dfn += 1
+            self.hp = min(self.max_hp, self.hp + 8)
+            self.say("LEVEL UP! Now level %d." % self.level)
+
+    def beasts_move(self):
+        for beast in list(self.beasts):
+            dx, dy = self.x - beast.x, self.y - beast.y
+            distance = abs(dx) + abs(dy)
+            if distance == 1:
+                hit = max(0, beast.atk + random.randint(-2, 1)
+                          - self.dfn)
+                self.hp -= hit
+                if hit:
+                    self.say("The %s hits you: -%d" % (beast.name, hit))
+                else:
+                    self.say("You block the %s!" % beast.name)
+            elif distance <= 6:
+                steps = [(sign(dx), 0), (0, sign(dy))]
+                if abs(dy) > abs(dx):
+                    steps.reverse()
+                if beast.kind == "b" and random.random() < 0.5:
+                    steps = [random.choice(list(MOVES.values()))]
+                for sx, sy in steps:
+                    x, y = beast.x + sx, beast.y + sy
+                    if ((sx or sy) and self.grid[y][x] != "#"
+                            and not self.beast_at(x, y)
+                            and (x, y) != (self.x, self.y)):
+                        beast.x, beast.y = x, y
+                        break
+
+    def shop(self):
+        note = "A trader sits by the stairs."
+        goods = {"1": ("Potion", 15), "2": ("Sword  +2 Atk", 35),
+                 "3": ("Armour +1 Def", 40)}
+        while True:
+            clear()
+            print("=" * 32)
+            print("        THE CAVE TRADER")
+            print("=" * 32)
+            print(note)
+            print("Gold: %d   Potions: %d\n" % (self.gold, self.potions))
+            for key, (name, price) in goods.items():
+                print(" %s) %-16s %3dg" % (key, name, price))
+            print(" 0) Go down the stairs")
+            choice = ask("\nBuy: ")
+            if choice in ("0", ""):
+                return
+            if choice not in goods:
+                note = "Pick 0, 1, 2 or 3."
+                continue
+            name, price = goods[choice]
+            if self.gold < price:
+                note = "Not enough gold!"
+                continue
+            self.gold -= price
+            if choice == "1":
+                self.potions += 1
+            elif choice == "2":
+                self.atk += 2
+            else:
+                self.dfn += 1
+            note = "Sold! Anything else?"
+
+    def score(self):
+        return (self.gold + self.total_xp * 2 + self.depth * 50
+                + (500 if self.won else 0))
+
+
+HELP = """
+HOW TO PLAY
+ w = up      s = down
+ a = left    d = right
+ p = drink potion
+ . = wait    h = help    q = quit
+
+Type many moves at once (ddds)
+to walk faster. You stop if you
+get hurt or see a new beast.
+Walk into a beast to attack it.
+
+ @ you     # rock     . floor
+ $ gold    ! potion   > stairs
+ ) sword   ] armour
+ r rat     b bat      s snake
+ g goblin  T troll    D DRAGON
+"""
+
+
+def best_score(new):
+    """Return the old best and save the new one if higher."""
+    try:
+        with open(SCORE_FILE) as f:
+            old = int(f.read())
+    except (OSError, ValueError):
+        old = 0
+    if new > old:
+        try:
+            with open(SCORE_FILE, "w") as f:
+                f.write(str(new))
+        except OSError:
+            pass
+    return old
+
+
+def play():
+    game = Game()
+    while game.hp > 0 and not game.won:
+        game.draw()
+        command = ask("Move (h=help): ")
+        if command == "q":
+            if ask("Really quit? (y/n): ") == "y":
+                break
+            continue
+        if command == "h":
+            clear()
+            print(HELP)
+            ask("Press Enter...")
+            continue
+        for key in command[:10]:
+            hp, depth, before = game.hp, game.depth, game.in_view()
+            if not game.act(key):
+                break
+            if (game.hp < hp or game.depth != depth or game.won
+                    or game.in_view() - before):
+                break
+
+    game.draw()
+    print("=" * 32)
+    if game.won:
+        print("  *** YOU SLEW THE DRAGON ***")
+        print("  The treasure is yours!")
+    elif game.hp <= 0:
+        print("  YOU DIED on floor %d." % game.depth)
+    else:
+        print("  You fled the cave.")
+    score = game.score()
+    old = best_score(score)
+    print("  Beasts slain: %d" % game.kills)
+    print("  Score: %d   Best: %d" % (score, max(score, old)))
+    if score > old:
+        print("  NEW HIGH SCORE!")
+    print("=" * 32)
+
+
+def main():
+    clear()
+    print(r"""
+ ____  _____ _____ ____
+|  _ \| ____| ____|  _ \
+| | | |  _| |  _| | |_) |
+| |_| | |___| |___|  __/
+|____/|_____|_____|_|
+  ____    ___     _______
+ / ___|  / \ \   / / ____|
+| |     / _ \ \ / /|  _|
+| |___ / ___ \ V / | |___
+ \____/_/   \_\_/  |_____|""")
+    print(HELP)
+    ask("Press Enter to start...")
+    while True:
+        play()
+        if ask("Play again? (y/n): ") != "y":
+            print("Thanks for playing!")
+            break
+
+
+if __name__ == "__main__":
+    main()
